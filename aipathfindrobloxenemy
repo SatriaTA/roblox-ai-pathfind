@@ -1,0 +1,590 @@
+-- Pathfinding NPC Script
+local NPC = script.Parent
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local Debris = game:GetService("Debris")
+
+-- =======================
+-- CONFIG
+-- =======================
+local PATROL_FOLDER_NAME = "AdvPathfind"
+
+local CHASE_START_DISTANCE = 22
+local CHASE_STOP_DISTANCE  = 28
+local LOST_PLAYER_WAIT = 2.0
+
+-- 50ms logic loop
+local TICK_DT = 0.05
+
+-- Path recompute gating
+local MIN_REPATH_INTERVAL = 0.15
+local TARGET_MOVED_REPATH = 2.5
+local STUCK_REPATH_TIME   = 0.8
+local WAYPOINT_TIMEOUT    = 2.0
+
+-- Movement feel
+local HUMAN_WALKSPEED = 14
+local HUMAN_JUMPPOWER = 50 -- increase if your obstacles are tall (e.g. 60-70)
+
+-- Parkour / obstacle jump helper
+local SMART_JUMP_ENABLED = true
+local SMART_JUMP_CHECK_DIST = 4.0
+local SMART_JUMP_HEIGHT_ALLOW = 6.0
+local SMART_JUMP_COOLDOWN = 0.35
+
+-- Patrol
+local PATROL_MODE = "RANDOM" -- "RANDOM" or "SEQUENTIAL"
+local PATROL_REACH_DIST = 4.0
+
+-- Debug: "PLAYER", "PART", "BOTH", "OFF"
+local DEBUG_MODE = "BOTH"
+local DEBUG_LIFETIME = 1.2
+
+-- Animations
+local WALK_ANIM_ID = "rbxassetid://742640026"
+local JUMP_ANIM_ID = "rbxassetid://742637942"
+
+-- Chase smoothing (no jitter)
+local DIRECT_CHASE_DISTANCE = 12      -- within this, direct follow (no path)
+local DIRECT_CHASE_CMD_DT   = 0.12    -- send MoveTo to player at most every 0.12s
+
+local CHASE_REPATH_PLAYER_MOVE = 10   -- only consider repath if player moved this much
+local CHASE_REPATH_MIN_DISTANCE = 18  -- only repath if still far
+
+-- Path agent
+local PATH_PARAMS = {
+	AgentRadius = 2,
+	AgentHeight = 5,
+	AgentCanJump = true,
+	AgentCanClimb = true,
+}
+
+-- =======================
+-- NPC SETUP
+-- =======================
+local Humanoid = NPC:FindFirstChildOfClass("Humanoid")
+local Root = NPC:FindFirstChild("HumanoidRootPart")
+if not Humanoid or not Root then
+	warn("[AdvAI] Missing Humanoid or HumanoidRootPart.")
+	return
+end
+
+-- Unanchor all parts (critical)
+for _, d in ipairs(NPC:GetDescendants()) do
+	if d:IsA("BasePart") then
+		d.Anchored = false
+	end
+end
+
+Humanoid.AutoRotate = true
+Humanoid.PlatformStand = false
+Humanoid.Sit = false
+Humanoid.WalkSpeed = HUMAN_WALKSPEED
+
+-- Make sure jumping is actually enabled
+pcall(function()
+	Humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+	Humanoid:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
+end)
+
+-- Force jump power mode for consistent jump
+pcall(function()
+	Humanoid.UseJumpPower = true
+	Humanoid.JumpPower = HUMAN_JUMPPOWER
+end)
+pcall(function()
+	-- If your game uses JumpHeight instead, set a reasonable value too
+	Humanoid.JumpHeight = 7.2
+end)
+
+-- Server authoritative physics (reduces weirdness)
+pcall(function()
+	Root:SetNetworkOwner(nil)
+end)
+
+-- =======================
+-- ANIMATIONS (WALK + JUMP)
+-- =======================
+local Animator = Humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator")
+Animator.Parent = Humanoid
+
+local function loadTrack(animId)
+	local anim = Instance.new("Animation")
+	anim.AnimationId = animId
+	local ok, track = pcall(function()
+		return Animator:LoadAnimation(anim)
+	end)
+	if ok and track then
+		return track
+	end
+	return nil
+end
+
+local walkTrack = loadTrack(WALK_ANIM_ID)
+if walkTrack then
+	walkTrack.Priority = Enum.AnimationPriority.Movement
+	walkTrack.Looped = true
+else
+	warn("[AdvAI] Walk animation failed to load (permissions/ownership?).")
+end
+
+local jumpTrack = loadTrack(JUMP_ANIM_ID)
+if jumpTrack then
+	jumpTrack.Priority = Enum.AnimationPriority.Action
+	jumpTrack.Looped = false
+else
+	warn("[AdvAI] Jump animation failed to load (permissions/ownership?).")
+end
+
+local inAir = false
+
+-- Play/stop walk based on humanoid Running
+Humanoid.Running:Connect(function(speed)
+	if inAir then
+		if walkTrack and walkTrack.IsPlaying then walkTrack:Stop(0.08) end
+		return
+	end
+
+	if speed > 0.75 then
+		if walkTrack and not walkTrack.IsPlaying then
+			walkTrack:Play(0.10, 1, 1)
+		end
+		if walkTrack and Humanoid.WalkSpeed > 0 then
+			local ratio = math.clamp(speed / Humanoid.WalkSpeed, 0.85, 1.45)
+			pcall(function() walkTrack:AdjustSpeed(ratio) end)
+		end
+	else
+		if walkTrack and walkTrack.IsPlaying then
+			walkTrack:Stop(0.10)
+		end
+	end
+end)
+
+-- Jump anim based on state (Jumping/Freefall)
+Humanoid.StateChanged:Connect(function(_, newState)
+	if newState == Enum.HumanoidStateType.Jumping or newState == Enum.HumanoidStateType.Freefall then
+		inAir = true
+		if walkTrack and walkTrack.IsPlaying then walkTrack:Stop(0.06) end
+		if jumpTrack then
+			jumpTrack:Play(0.05, 1, 1)
+		end
+	elseif newState == Enum.HumanoidStateType.Landed or newState == Enum.HumanoidStateType.Running or newState == Enum.HumanoidStateType.RunningNoPhysics then
+		inAir = false
+		if jumpTrack and jumpTrack.IsPlaying then
+			jumpTrack:Stop(0.06)
+		end
+	end
+end)
+
+-- =======================
+-- PATROL PARTS
+-- =======================
+local patrolFolder = workspace:FindFirstChild(PATROL_FOLDER_NAME)
+if not patrolFolder then
+	warn("[AdvAI] Folder not found: workspace." .. PATROL_FOLDER_NAME)
+	return
+end
+
+local function getPatrolParts()
+	local list = {}
+	for _, d in ipairs(patrolFolder:GetDescendants()) do
+		if d:IsA("BasePart") then
+			table.insert(list, d)
+		end
+	end
+	return list
+end
+
+local patrolParts = getPatrolParts()
+if #patrolParts == 0 then
+	warn("[AdvAI] No BaseParts inside workspace." .. PATROL_FOLDER_NAME)
+	return
+end
+
+patrolFolder.DescendantAdded:Connect(function() patrolParts = getPatrolParts() end)
+patrolFolder.DescendantRemoving:Connect(function() patrolParts = getPatrolParts() end)
+
+local patrolIndex = 0
+local function pickNextPatrolPart()
+	if #patrolParts == 0 then return nil end
+	if PATROL_MODE == "SEQUENTIAL" then
+		patrolIndex += 1
+		if patrolIndex > #patrolParts then patrolIndex = 1 end
+		return patrolParts[patrolIndex]
+	else
+		return patrolParts[math.random(1, #patrolParts)]
+	end
+end
+
+-- =======================
+-- PLAYER TARGETING
+-- =======================
+local function getNearestPlayerRoot(maxDist)
+	local bestRoot, bestDist
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		if char then
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hrp and hum and hum.Health > 0 then
+				local d = (hrp.Position - Root.Position).Magnitude
+				if d <= maxDist and (not bestDist or d < bestDist) then
+					bestDist = d
+					bestRoot = hrp
+				end
+			end
+		end
+	end
+	return bestRoot, bestDist
+end
+
+local function targetValid(rootPart)
+	if not rootPart or not rootPart.Parent then return false end
+	local hum = rootPart.Parent:FindFirstChildOfClass("Humanoid")
+	return hum and hum.Health > 0
+end
+
+-- =======================
+-- DEBUG WAYPOINT DOTS
+-- =======================
+local debugFolder = workspace:FindFirstChild("DebugPath") or Instance.new("Folder")
+debugFolder.Name = "DebugPath"
+debugFolder.Parent = workspace
+
+local function clearDebug(tag)
+	for _, obj in ipairs(debugFolder:GetChildren()) do
+		if obj:GetAttribute("Tag") == tag then
+			obj:Destroy()
+		end
+	end
+end
+
+local function drawWaypoints(waypoints, tag)
+	if DEBUG_MODE == "OFF" then return end
+	if DEBUG_MODE ~= "BOTH" and DEBUG_MODE ~= tag then return end
+
+	clearDebug(tag)
+	for _, wp in ipairs(waypoints) do
+		local p = Instance.new("Part")
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanTouch = false
+		p.CanQuery = false
+		p.Shape = Enum.PartType.Ball
+		p.Size = Vector3.new(0.35, 0.35, 0.35)
+		p.Material = Enum.Material.Neon
+		p.Position = wp.Position + Vector3.new(0, 0.3, 0)
+		p:SetAttribute("Tag", tag)
+		p.Parent = debugFolder
+		Debris:AddItem(p, DEBUG_LIFETIME)
+	end
+end
+
+-- =======================
+-- JUMP HELPERS (ACTUALLY JUMP)
+-- =======================
+local lastSmartJump = 0
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.FilterDescendantsInstances = {NPC}
+
+local function doJump()
+	-- Force jump reliably
+	Humanoid.Jump = true
+	pcall(function()
+		Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+	end)
+end
+
+local function trySmartJump()
+	if not SMART_JUMP_ENABLED then return end
+	if os.clock() - lastSmartJump < SMART_JUMP_COOLDOWN then return end
+	if Humanoid.FloorMaterial == Enum.Material.Air then return end
+
+	local moveDir = Humanoid.MoveDirection
+	if moveDir.Magnitude < 0.1 then return end
+
+	local origin = Root.Position + Vector3.new(0, 2.0, 0)
+	local dir = moveDir.Unit * SMART_JUMP_CHECK_DIST
+	local hit = workspace:Raycast(origin, dir, rayParams)
+
+	if hit and hit.Instance and hit.Instance.CanCollide then
+		-- if obstacle isn't too tall, jump it
+		if hit.Position.Y - Root.Position.Y <= SMART_JUMP_HEIGHT_ALLOW then
+			lastSmartJump = os.clock()
+			doJump()
+		end
+	end
+end
+
+-- =======================
+-- PATH DRIVER (MoveToFinished) + JUMP WAYPOINTS
+-- =======================
+local activeWaypoints = nil
+local wpIndex = 1
+local moveToken = 0
+local lastWaypointCommandTime = 0
+
+-- Used so MoveToFinished knows whether to jump for this path
+local currentPathIsChasing = false
+local currentChaseHumanoid = nil
+local currentDebugTag = "PART"
+
+local function computePath(goalPos)
+	local path = PathfindingService:CreatePath(PATH_PARAMS)
+	path:ComputeAsync(Root.Position, goalPos)
+	return path
+end
+
+local function shouldDoJumpWaypoint(isChasing, chaseHumanoid)
+	if not isChasing then
+		return true
+	end
+	-- prevent "mirror jump" if player is in air
+	if chaseHumanoid and chaseHumanoid.FloorMaterial == Enum.Material.Air then
+		return false
+	end
+	return true
+end
+
+local function commandWaypointMove()
+	if not activeWaypoints or not activeWaypoints[wpIndex] then return end
+
+	local wp = activeWaypoints[wpIndex]
+	if wp.Action == Enum.PathWaypointAction.Jump then
+		if shouldDoJumpWaypoint(currentPathIsChasing, currentChaseHumanoid) then
+			doJump()
+		end
+	end
+
+	Humanoid:MoveTo(wp.Position)
+	lastWaypointCommandTime = os.clock()
+end
+
+local function setNewPath(goalPos, debugTag, isChasing, chaseHumanoid)
+	moveToken += 1
+	local myToken = moveToken
+
+	local path = computePath(goalPos)
+	if myToken ~= moveToken then return end
+
+	currentPathIsChasing = isChasing
+	currentChaseHumanoid = chaseHumanoid
+	currentDebugTag = debugTag
+
+	if path.Status ~= Enum.PathStatus.Success then
+		activeWaypoints = nil
+		wpIndex = 1
+		Humanoid:MoveTo(goalPos)
+		lastWaypointCommandTime = os.clock()
+		return
+	end
+
+	activeWaypoints = path:GetWaypoints()
+	wpIndex = 1
+	drawWaypoints(activeWaypoints, debugTag)
+
+	commandWaypointMove()
+end
+
+Humanoid.MoveToFinished:Connect(function(reached)
+	if not activeWaypoints or not activeWaypoints[wpIndex] then return end
+
+	if reached then
+		wpIndex += 1
+		if activeWaypoints[wpIndex] then
+			commandWaypointMove()
+		end
+	end
+end)
+
+-- =======================
+-- STATE MACHINE
+-- =======================
+local STATE_PATROL   = "PATROL"
+local STATE_CHASE    = "CHASE"
+local STATE_COOLDOWN = "COOLDOWN"
+
+local patrolVisible = true
+local state = STATE_PATROL
+
+local chaseTargetRoot = nil
+local patrolTargetPart = pickNextPatrolPart()
+local cooldownUntil = 0
+
+local lastRepath = 0
+local lastTargetPos = nil
+local lastProgressPos = Root.Position
+local lastProgressTime = os.clock()
+local lastDirectMoveCmdTime = 0
+
+while Humanoid.Health > 0 do
+	local now = os.clock()
+
+	-- progress / stuck
+	local moved = (Root.Position - lastProgressPos).Magnitude
+	if moved > 1.0 then
+		lastProgressPos = Root.Position
+		lastProgressTime = now
+	end
+	local stuck = (now - lastProgressTime) > STUCK_REPATH_TIME
+
+	-- waypoint timeout repath
+	local waypointTimedOut = false
+	if activeWaypoints and activeWaypoints[wpIndex] then
+		if (now - lastWaypointCommandTime) > WAYPOINT_TIMEOUT then
+			waypointTimedOut = true
+		end
+	end
+
+	-- =======================
+	-- STATE TRANSITIONS
+	-- =======================
+	if state == STATE_PATROL then
+		local nearRoot = getNearestPlayerRoot(CHASE_START_DISTANCE)
+		if nearRoot then
+			patrolVisible = false
+			patrolTargetPart = nil
+			clearDebug("PART")
+
+			state = STATE_CHASE
+			chaseTargetRoot = nearRoot
+
+			activeWaypoints = nil
+			wpIndex = 1
+			lastTargetPos = nil
+		end
+
+	elseif state == STATE_CHASE then
+		if not targetValid(chaseTargetRoot) then
+			state = STATE_COOLDOWN
+			cooldownUntil = now + LOST_PLAYER_WAIT
+			patrolVisible = false
+			clearDebug("PLAYER")
+
+			chaseTargetRoot = nil
+			activeWaypoints = nil
+			wpIndex = 1
+			lastTargetPos = nil
+		else
+			local d = (chaseTargetRoot.Position - Root.Position).Magnitude
+			if d > CHASE_STOP_DISTANCE then
+				state = STATE_COOLDOWN
+				cooldownUntil = now + LOST_PLAYER_WAIT
+				patrolVisible = false
+				clearDebug("PLAYER")
+
+				chaseTargetRoot = nil
+				activeWaypoints = nil
+				wpIndex = 1
+				lastTargetPos = nil
+			end
+		end
+
+	elseif state == STATE_COOLDOWN then
+		-- stop issuing MoveTo commands while waiting
+		if now >= cooldownUntil then
+			patrolVisible = true
+			patrolTargetPart = pickNextPatrolPart()
+
+			state = STATE_PATROL
+			activeWaypoints = nil
+			wpIndex = 1
+			lastTargetPos = nil
+		end
+	end
+
+	-- =======================
+	-- ACTION PER STATE
+	-- =======================
+	if state == STATE_CHASE and chaseTargetRoot and targetValid(chaseTargetRoot) then
+		local chaseHum = chaseTargetRoot.Parent:FindFirstChildOfClass("Humanoid")
+		local playerPos = chaseTargetRoot.Position
+		local distToPlayer = (playerPos - Root.Position).Magnitude
+
+		-- close: direct follow (throttled), no pathfinding
+		if distToPlayer <= DIRECT_CHASE_DISTANCE then
+			activeWaypoints = nil
+			wpIndex = 1
+
+			if (now - lastDirectMoveCmdTime) >= DIRECT_CHASE_CMD_DT then
+				Humanoid:MoveTo(playerPos)
+				lastDirectMoveCmdTime = now
+			end
+
+			trySmartJump()
+		else
+			-- far: follow existing path; don't spam MoveTo(playerPos)
+			if not activeWaypoints or #activeWaypoints == 0 then
+				lastRepath = now
+				lastTargetPos = playerPos
+				setNewPath(playerPos, "PLAYER", true, chaseHum)
+			end
+
+			local finishedPath = (activeWaypoints ~= nil and wpIndex > #activeWaypoints)
+
+			local playerMovedALot = false
+			if lastTargetPos then
+				playerMovedALot = (playerPos - lastTargetPos).Magnitude >= CHASE_REPATH_PLAYER_MOVE
+			else
+				playerMovedALot = true
+			end
+
+			local canRepath = (now - lastRepath) >= MIN_REPATH_INTERVAL
+			local needRepath =
+				stuck
+				or waypointTimedOut
+				or finishedPath
+				or (playerMovedALot and distToPlayer >= CHASE_REPATH_MIN_DISTANCE)
+
+			if canRepath and needRepath then
+				lastRepath = now
+				lastTargetPos = playerPos
+				setNewPath(playerPos, "PLAYER", true, chaseHum)
+			end
+
+			trySmartJump()
+		end
+
+	else
+		-- PATROL
+		if state == STATE_PATROL and patrolVisible then
+			if not patrolTargetPart or not patrolTargetPart.Parent then
+				patrolParts = getPatrolParts()
+				patrolTargetPart = pickNextPatrolPart()
+			end
+
+			if patrolTargetPart then
+				local goalPos = patrolTargetPart.Position
+
+				if (Root.Position - goalPos).Magnitude <= PATROL_REACH_DIST then
+					patrolTargetPart = pickNextPatrolPart()
+					if patrolTargetPart then
+						goalPos = patrolTargetPart.Position
+					end
+				end
+
+				local targetMovedEnough
+				if not lastTargetPos then
+					targetMovedEnough = true
+				else
+					targetMovedEnough = (goalPos - lastTargetPos).Magnitude >= TARGET_MOVED_REPATH
+				end
+
+				local finishedPath = (activeWaypoints ~= nil and wpIndex > #activeWaypoints)
+				local canRepath = (now - lastRepath) >= MIN_REPATH_INTERVAL
+				local needRepath = (not activeWaypoints) or targetMovedEnough or stuck or waypointTimedOut or finishedPath
+
+				if canRepath and needRepath then
+					lastRepath = now
+					lastTargetPos = goalPos
+					setNewPath(goalPos, "PART", false, nil)
+				end
+
+				trySmartJump()
+			end
+		end
+	end
+
+	task.wait(TICK_DT)
+end
