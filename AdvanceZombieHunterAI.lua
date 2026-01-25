@@ -1,4 +1,4 @@
---// Smooth Path AI (Wander -> Chase -> Return) + Intermediate Features
+--// Smooth Path AI (Wander -> Chase -> Return) + Intermediate Features (This Lua Code Implemented on Backrooms Insanity - Level 1)
 --// Author: gravioleknight
 --//
 --// WHAT THIS SCRIPT DOES:
